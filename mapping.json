@@ -1,0 +1,18 @@
+{
+  "db_0": {"host": "postgres_00", "port": 5432, "database": "db_0"},
+  "db_1": {"host": "postgres_00", "port": 5432, "database": "db_1"},
+  "db_2": {"host": "postgres_00", "port": 5432, "database": "db_2"},
+  "db_3": {"host": "postgres_00", "port": 5432, "database": "db_3"},
+  "db_4": {"host": "postgres_01", "port": 5432, "database": "db_4"},
+  "db_5": {"host": "postgres_01", "port": 5432, "database": "db_5"},
+  "db_6": {"host": "postgres_01", "port": 5432, "database": "db_6"},
+  "db_7": {"host": "postgres_01", "port": 5432, "database": "db_7"},
+  "db_8": {"host": "postgres_02", "port": 5432, "database": "db_8"},
+  "db_9": {"host": "postgres_02", "port": 5432, "database": "db_9"},
+  "db_a": {"host": "postgres_02", "port": 5432, "database": "db_a"},
+  "db_b": {"host": "postgres_02", "port": 5432, "database": "db_b"},
+  "db_c": {"host": "postgres_03", "port": 5432, "database": "db_c"},
+  "db_d": {"host": "postgres_03", "port": 5432, "database": "db_d"},
+  "db_e": {"host": "postgres_03", "port": 5432, "database": "db_e"},
+  "db_f": {"host": "postgres_03", "port": 5432, "database": "db_f"}
+}

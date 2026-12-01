@@ -2,37 +2,55 @@ from fastapi import FastAPI, Response, Request
 from fastapi.responses import JSONResponse
 from fastapi.exceptions import RequestValidationError
 from pydantic import BaseModel, Field, model_validator, field_validator
-from typing import List, Optional
+from typing import List, Optional, Callable, Awaitable, TypeVar
 from datetime import date, datetime
 import asyncpg
+import asyncio
 import os
 import uuid
 import time
 from dotenv import load_dotenv
 from async_lru import alru_cache
+from shard_manager import ShardManager
 
 load_dotenv()
 
-app = FastAPI(title="Travel Planner API", version="1.0.0")
+app = FastAPI(title="Travel Planner API (Sharded)", version="2.0.0")
 
-DB_DSN = os.getenv("DATABASE_URL")
-pool = None
+DB_USER = os.getenv("DB_USER", "postgres")
+DB_PASSWORD = os.getenv("DB_PASSWORD", "postgres")
+MAPPING_PATH = os.getenv("MAPPING_PATH", "mapping.json")
 
-#-- Базовий рівень ізоляції READ COMMITTED
+shard_manager = ShardManager(
+    mapping_path=MAPPING_PATH,
+    db_user=DB_USER,
+    db_password=DB_PASSWORD
+)
+
+T = TypeVar("T")
+
+
 @app.on_event("startup")
 async def startup():
-    global pool
-    pool = await asyncpg.create_pool(
-        dsn=DB_DSN, 
-        min_size=5, 
-        max_size=20
-    )
-    
+    await shard_manager.init_pools()
+
+
 @app.on_event("shutdown")
 async def shutdown():
-    await pool.close()
+    await shard_manager.close_pools()
+
 
 start_time = time.time()
+
+
+async def execute_with_rebalance_retry(operation: Callable[[], Awaitable[T]]) -> T:
+    """Якщо шард мігрував і права на старому вузлі відкликані — перечитуємо mapping.json і повторюємо."""
+    try:
+        return await operation()
+    except asyncpg.InsufficientPrivilegeError:
+        await shard_manager.reload_mapping()
+        return await operation()
+
 
 @app.exception_handler(RequestValidationError)
 async def validation_exception_handler(request: Request, exc: RequestValidationError):
@@ -45,21 +63,26 @@ async def validation_exception_handler(request: Request, exc: RequestValidationE
         }
     )
 
+
 # --- LRU Кеш для читання деталей плану ---
-# maxsize=100 відповідає кількості паралельних користувачів
 @alru_cache(maxsize=100)
 async def fetch_plan_details(plan_id: uuid.UUID):
-    async with pool.acquire() as conn:
-        plan = await conn.fetchrow("SELECT * FROM travel_plans WHERE id = $1", plan_id)
-        if not plan:
-            return None
-        locations = await conn.fetch(
-            "SELECT * FROM locations WHERE travel_plan_id = $1 ORDER BY visit_order ASC", plan_id
-        )
-        result = dict(plan)
-        result['locations'] = [dict(loc) for loc in locations]
-        return result
-    
+    async def _query():
+        pool = shard_manager.get_pool(plan_id)
+        async with pool.acquire() as conn:
+            plan = await conn.fetchrow("SELECT * FROM travel_plans WHERE id = $1", plan_id)
+            if not plan:
+                return None
+            locations = await conn.fetch(
+                "SELECT * FROM locations WHERE travel_plan_id = $1 ORDER BY visit_order ASC", plan_id
+            )
+            result = dict(plan)
+            result['locations'] = [dict(loc) for loc in locations]
+            return result
+
+    return await execute_with_rebalance_retry(_query)
+
+
 # --- Моделі даних Pydantic ---
 class TravelPlanBase(BaseModel):
     title: str = Field(..., min_length=1, max_length=200)
@@ -159,12 +182,32 @@ class TravelPlanDetails(TravelPlan):
 class DatabaseHealth(BaseModel):
     status: str
     responseTime: float
-    
+    shardsActive: int
+    shardsTotal: int
+
+
 class HealthCheck(BaseModel):
     status: str
     timestamp: str
     uptime: Optional[float] = 0
     database: Optional[DatabaseHealth] = None
+
+
+# --- Допоміжний пошук шарду для операцій над локацією за її id ---
+async def find_plan_id_by_location(location_id: uuid.UUID) -> Optional[uuid.UUID]:
+    async def _search_in_pool(pool: asyncpg.Pool) -> Optional[uuid.UUID]:
+        async with pool.acquire() as conn:
+            return await conn.fetchval("SELECT travel_plan_id FROM locations WHERE id = $1", location_id)
+
+    results = await asyncio.gather(
+        *(_search_in_pool(pool) for pool in shard_manager.all_pools().values()),
+        return_exceptions=True
+    )
+    for res in results:
+        if isinstance(res, uuid.UUID):
+            return res
+    return None
+
 
 # --- Ендпоінти ---
 
@@ -181,10 +224,22 @@ async def list_travel_plans():
         FROM travel_plans tp
         ORDER BY tp.created_at DESC;
     """
-    try:
+
+    async def _fetch_shard(pool: asyncpg.Pool):
         async with pool.acquire() as conn:
-            plans = await conn.fetch(query)
-        return [dict(plan) for plan in plans]
+            rows = await conn.fetch(query)
+            return [dict(r) for r in rows]
+
+    try:
+        async def _op():
+            shard_results = await asyncio.gather(
+                *(_fetch_shard(pool) for pool in shard_manager.all_pools().values())
+            )
+            all_plans = [plan for shard_list in shard_results for plan in shard_list]
+            all_plans.sort(key=lambda x: x["created_at"], reverse=True)
+            return all_plans
+
+        return await execute_with_rebalance_retry(_op)
     except Exception:
         return JSONResponse(
             status_code=500,
@@ -216,17 +271,24 @@ async def create_travel_plan(plan: CreateTravelPlanRequest):
             }
         )
 
+    # Генеруємо UUID заздалегідь для вибору шарду
+    new_plan_id = uuid.uuid4()
+
     query = """
-        INSERT INTO travel_plans (title, description, start_date, end_date, budget, currency, is_public)
-        VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING *;
+        INSERT INTO travel_plans (id, title, description, start_date, end_date, budget, currency, is_public)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING *;
     """
     try:
-        async with pool.acquire() as conn:
-            row = await conn.fetchrow(
-                query, plan.title, plan.description, plan.start_date, 
-                plan.end_date, plan.budget, plan.currency, plan.is_public
-            )
-        return dict(row)
+        async def _op():
+            pool = shard_manager.get_pool(new_plan_id)
+            async with pool.acquire() as conn:
+                row = await conn.fetchrow(
+                    query, new_plan_id, plan.title, plan.description, plan.start_date,
+                    plan.end_date, plan.budget, plan.currency, plan.is_public
+                )
+            return dict(row)
+
+        return await execute_with_rebalance_retry(_op)
     except Exception:
         return JSONResponse(
             status_code=500,
@@ -300,43 +362,39 @@ async def update_travel_plan(id: uuid.UUID, plan: UpdateTravelPlanRequest):
     """
     
     try:
-        async with pool.acquire() as conn:
-            row = await conn.fetchrow(
-                query, plan.title, plan.description, plan.start_date, 
-                plan.end_date, plan.budget, plan.currency, plan.is_public, 
-                id, plan.version
-            )
-            
-            if not row:
-                # Перевіряємо, чи існує запис взагалі
-                exists = await conn.fetchval("SELECT version FROM travel_plans WHERE id = $1", id)
-                
-                # Обробка 404 помилки
-                if exists is None:
+        async def _op():
+            pool = shard_manager.get_pool(id)
+            async with pool.acquire() as conn:
+                row = await conn.fetchrow(
+                    query, plan.title, plan.description, plan.start_date,
+                    plan.end_date, plan.budget, plan.currency, plan.is_public,
+                    id, plan.version
+                )
+
+                if not row:
+                    exists = await conn.fetchval("SELECT version FROM travel_plans WHERE id = $1", id)
+                    if exists is None:
+                        return JSONResponse(
+                            status_code=404,
+                            content={
+                                "error": "Travel plan not found",
+                                "timestamp": datetime.utcnow().isoformat() + "Z"
+                            }
+                        )
                     return JSONResponse(
-                        status_code=404,
+                        status_code=409,
                         content={
-                            "error": "Travel plan not found",
-                            "timestamp": datetime.utcnow().isoformat() + "Z"
+                            "error": "Conflict: Travel plan was modified by another user",
+                            "current_version": exists,
+                            "message": "Please refresh and try again"
                         }
                     )
-                
-                # Обробка 409 помилки (версія не збіглася, конфлікт оптимістичного блокування)
-                return JSONResponse(
-                    status_code=409,
-                    content={
-                        "error": "Conflict: Travel plan was modified by another user",
-                        "current_version": exists,
-                        "message": "Please refresh and try again"
-                    }
-                )
-        
-        # Очищаємо кеш після успішного оновлення плану
-        fetch_plan_details.cache_clear()     
-        return dict(row)
-        
+
+            fetch_plan_details.cache_clear()
+            return dict(row)
+
+        return await execute_with_rebalance_retry(_op)
     except Exception:
-        # Обробка 500 помилки
         return JSONResponse(
             status_code=500,
             content={
@@ -344,6 +402,7 @@ async def update_travel_plan(id: uuid.UUID, plan: UpdateTravelPlanRequest):
                 "timestamp": datetime.utcnow().isoformat() + "Z"
             }
         )
+
 
 @app.delete(
     "/api/travel-plans/{id}", 
@@ -355,30 +414,27 @@ async def update_travel_plan(id: uuid.UUID, plan: UpdateTravelPlanRequest):
         500: {"description": "Internal server error"}
     }
 )
-async def delete_travel_plan(id: uuid.UUID, version: int): 
+async def delete_travel_plan(id: uuid.UUID, version: int):
     try:
-        async with pool.acquire() as conn:
-            result = await conn.execute("DELETE FROM travel_plans WHERE id = $1 AND version = $2", id, version)
-            
-            if result == "DELETE 0":
-                # Перевіряємо, чи план не знайдено, чи це конфлікт версій
-                exists = await conn.fetchval("SELECT version FROM travel_plans WHERE id = $1", id)
-                if exists is None:
-                    return JSONResponse(status_code=404, content={"error": "Travel plan not found"})
-                
-                # Якщо план існує, але версія не збіглася — це 409 Conflict
-                return JSONResponse(
-                    status_code=409,
-                    content={
-                        "error": "Conflict: Travel plan was modified by another user",
-                        "current_version": exists
-                    }
-                )
-        # Очищаємо кеш після успішного видалення
-        fetch_plan_details.cache_clear()
-                
-        return Response(status_code=204)
-        
+        async def _op():
+            pool = shard_manager.get_pool(id)
+            async with pool.acquire() as conn:
+                result = await conn.execute("DELETE FROM travel_plans WHERE id = $1 AND version = $2", id, version)
+                if result == "DELETE 0":
+                    exists = await conn.fetchval("SELECT version FROM travel_plans WHERE id = $1", id)
+                    if exists is None:
+                        return JSONResponse(status_code=404, content={"error": "Travel plan not found"})
+                    return JSONResponse(
+                        status_code=409,
+                        content={
+                            "error": "Conflict: Travel plan was modified by another user",
+                            "current_version": exists
+                        }
+                    )
+            fetch_plan_details.cache_clear()
+            return Response(status_code=204)
+
+        return await execute_with_rebalance_retry(_op)
     except Exception:
         return JSONResponse(
             status_code=500,
@@ -387,10 +443,11 @@ async def delete_travel_plan(id: uuid.UUID, version: int):
                 "timestamp": datetime.utcnow().isoformat() + "Z"
             }
         )
-        
+
+
 @app.post(
-    "/api/travel-plans/{id}/locations", 
-    status_code=201, 
+    "/api/travel-plans/{id}/locations",
+    status_code=201,
     response_model=Location,
     tags=["Locations"],
     responses={
@@ -413,54 +470,48 @@ async def add_location(id: uuid.UUID, loc: CreateLocationRequest):
         )
 
     try:
-        async with pool.acquire() as conn:
-            async with conn.transaction():
-                # Блокування батьківського плану подорожі для уникнення конфліктів
-                plan = await conn.fetchrow(
-                    "UPDATE travel_plans SET version=version+1, updated_at=NOW() WHERE id=$1 AND version=$2 RETURNING version", 
-                    id, loc.parent_version
-                )
-                if not plan:
-                    # Перевіряємо, чи план не знайдено, чи це конфлікт версій
-                    current_v = await conn.fetchval("SELECT version FROM travel_plans WHERE id = $1", id)
-                    
-                    if current_v is None:
+        async def _op():
+            pool = shard_manager.get_pool(id)
+            async with pool.acquire() as conn:
+                async with conn.transaction():
+                    plan = await conn.fetchrow(
+                        "UPDATE travel_plans SET version=version+1, updated_at=NOW() WHERE id=$1 AND version=$2 RETURNING version",
+                        id, loc.parent_version
+                    )
+                    if not plan:
+                        current_v = await conn.fetchval("SELECT version FROM travel_plans WHERE id = $1", id)
+                        if current_v is None:
+                            return JSONResponse(
+                                status_code=404,
+                                content={
+                                    "error": "Travel plan not found",
+                                    "timestamp": datetime.utcnow().isoformat() + "Z"
+                                }
+                            )
                         return JSONResponse(
-                            status_code=404,
+                            status_code=409,
                             content={
-                                "error": "Travel plan not found",
-                                "timestamp": datetime.utcnow().isoformat() + "Z"
+                                "error": "Conflict: The travel plan was modified by another user",
+                                "current_version": current_v
                             }
                         )
-                    
-                    # Якщо план існує, але версія не збіглася — це 409 Conflict
-                    return JSONResponse(
-                        status_code=409,
-                        content={
-                            "error": "Conflict: The travel plan was modified by another user",
-                            "current_version": current_v
-                        }
+
+                    next_order = await conn.fetchval(
+                        "SELECT COALESCE(MAX(visit_order), 0) + 1 FROM locations WHERE travel_plan_id = $1",
+                        id
                     )
-                
-                # Отримуємо наступний visit_order для нової локації, дія безпечна від паралельних потоків
-                next_order = await conn.fetchval(
-                    "SELECT COALESCE(MAX(visit_order), 0) + 1 FROM locations WHERE travel_plan_id = $1", 
-                    id
-                )
-                # Додаємо саму локацію з гарантовано унікальним порядком
-                query = """
-                    INSERT INTO locations (travel_plan_id, name, address, latitude, longitude, visit_order, arrival_date, departure_date, budget, notes)
-                    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING *;
-                """
-                row = await conn.fetchrow(
-                    query, id, loc.name, loc.address, loc.latitude, loc.longitude, 
-                    next_order, loc.arrival_date, loc.departure_date, loc.budget, loc.notes
-                )
-        # Інвалідація кешу деталей плану
-        fetch_plan_details.cache_clear()
-        
-        return dict(row)
-        
+                    query = """
+                        INSERT INTO locations (travel_plan_id, name, address, latitude, longitude, visit_order, arrival_date, departure_date, budget, notes)
+                        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING *;
+                    """
+                    row = await conn.fetchrow(
+                        query, id, loc.name, loc.address, loc.latitude, loc.longitude,
+                        next_order, loc.arrival_date, loc.departure_date, loc.budget, loc.notes
+                    )
+            fetch_plan_details.cache_clear()
+            return dict(row)
+
+        return await execute_with_rebalance_retry(_op)
     except Exception:
         return JSONResponse(
             status_code=500,
@@ -469,6 +520,7 @@ async def add_location(id: uuid.UUID, loc: CreateLocationRequest):
                 "timestamp": datetime.utcnow().isoformat() + "Z"
             }
         )
+
 
 @app.put(
     "/api/locations/{id}", 
@@ -494,48 +546,47 @@ async def update_location(id: uuid.UUID, loc: UpdateLocationRequest):
         )
 
     try:
-        async with pool.acquire() as conn:
-            async with conn.transaction():
-                # Отримуємо travel_plan_id для батьківського плану цієї локації
-                plan_id = await conn.fetchval("SELECT travel_plan_id FROM locations WHERE id = $1", id)
-                if not plan_id:
-                    return JSONResponse(
-                        status_code=404,
-                        content={
-                            "error": "Location not found",
-                            "timestamp": datetime.utcnow().isoformat() + "Z"
-                        }
-                    )
-
-                # Перевіряємо parent_version при блокуванні
-                plan = await conn.fetchrow(
-                    "UPDATE travel_plans SET version = version + 1, updated_at = NOW() WHERE id = $1 AND version = $2 RETURNING version", 
-                    plan_id, loc.parent_version
+        async def _op():
+            plan_id = await find_plan_id_by_location(id)
+            if not plan_id:
+                return JSONResponse(
+                    status_code=404,
+                    content={
+                        "error": "Location not found",
+                        "timestamp": datetime.utcnow().isoformat() + "Z"
+                    }
                 )
-                
-                if not plan:
-                    # Отримуємо реальну поточну версію для повідомлення
-                    current_v = await conn.fetchval("SELECT version FROM travel_plans WHERE id = $1", plan_id)
-                    return JSONResponse(
-                        status_code=409,
-                        content={
-                            "error": "Conflict: The travel plan was modified by another user",
-                            "current_version": current_v
-                        }
-                    )
 
-                # Оновлюємо саму локацію в ізольованому середовищі
-                query = """
-                    UPDATE locations 
-                    SET name=$1, address=$2, latitude=$3, longitude=$4, arrival_date=$5, departure_date=$6, budget=$7, notes=$8
-                    WHERE id=$9 RETURNING *;
-                """
-                row = await conn.fetchrow(query, loc.name, loc.address, loc.latitude, loc.longitude, loc.arrival_date, loc.departure_date, loc.budget, loc.notes, id)
-        
-        # Інвалідація кешу після оновлення локації
-        fetch_plan_details.cache_clear()
-        return dict(row)
-        
+            pool = shard_manager.get_pool(plan_id)
+            async with pool.acquire() as conn:
+                async with conn.transaction():
+                    plan = await conn.fetchrow(
+                        "UPDATE travel_plans SET version = version + 1, updated_at = NOW() WHERE id = $1 AND version = $2 RETURNING version",
+                        plan_id, loc.parent_version
+                    )
+                    if not plan:
+                        current_v = await conn.fetchval("SELECT version FROM travel_plans WHERE id = $1", plan_id)
+                        return JSONResponse(
+                            status_code=409,
+                            content={
+                                "error": "Conflict: The travel plan was modified by another user",
+                                "current_version": current_v
+                            }
+                        )
+
+                    query = """
+                        UPDATE locations 
+                        SET name=$1, address=$2, latitude=$3, longitude=$4, arrival_date=$5, departure_date=$6, budget=$7, notes=$8
+                        WHERE id=$9 RETURNING *;
+                    """
+                    row = await conn.fetchrow(
+                        query, loc.name, loc.address, loc.latitude, loc.longitude,
+                        loc.arrival_date, loc.departure_date, loc.budget, loc.notes, id
+                    )
+            fetch_plan_details.cache_clear()
+            return dict(row)
+
+        return await execute_with_rebalance_retry(_op)
     except Exception:
         return JSONResponse(
             status_code=500,
@@ -557,35 +608,34 @@ async def update_location(id: uuid.UUID, loc: UpdateLocationRequest):
 )
 async def delete_location(id: uuid.UUID, parent_version: int):
     try:
-        async with pool.acquire() as conn:
-            async with conn.transaction():
-                plan_id = await conn.fetchval("SELECT travel_plan_id FROM locations WHERE id = $1", id)
-                if not plan_id:
-                    return JSONResponse(
-                        status_code=404,
-                        content={
-                            "error": "Location not found",
-                            "timestamp": datetime.utcnow().isoformat() + "Z"
-                        }
-                    )
-
-                # Блокуємо план із перевіркою версії
-                plan = await conn.fetchrow(
-                    "UPDATE travel_plans SET version = version + 1, updated_at = NOW() WHERE id = $1 AND version = $2 RETURNING version", 
-                    plan_id, parent_version
+        async def _op():
+            plan_id = await find_plan_id_by_location(id)
+            if not plan_id:
+                return JSONResponse(
+                    status_code=404,
+                    content={
+                        "error": "Location not found",
+                        "timestamp": datetime.utcnow().isoformat() + "Z"
+                    }
                 )
-                
-                if not plan:
-                    current_v = await conn.fetchval("SELECT version FROM travel_plans WHERE id = $1", plan_id)
-                    return JSONResponse(status_code=409, content={"error": "Conflict", "current_version": current_v})
-                
-                await conn.execute("DELETE FROM locations WHERE id = $1", id)
-                
-        # Інвалідація кешу після видалення локації
-        fetch_plan_details.cache_clear()
 
-        return Response(status_code=204)
-        
+            pool = shard_manager.get_pool(plan_id)
+            async with pool.acquire() as conn:
+                async with conn.transaction():
+                    plan = await conn.fetchrow(
+                        "UPDATE travel_plans SET version = version + 1, updated_at = NOW() WHERE id = $1 AND version = $2 RETURNING version",
+                        plan_id, parent_version
+                    )
+                    if not plan:
+                        current_v = await conn.fetchval("SELECT version FROM travel_plans WHERE id = $1", plan_id)
+                        return JSONResponse(status_code=409, content={"error": "Conflict", "current_version": current_v})
+
+                    await conn.execute("DELETE FROM locations WHERE id = $1", id)
+
+            fetch_plan_details.cache_clear()
+            return Response(status_code=204)
+
+        return await execute_with_rebalance_retry(_op)
     except Exception:
         return JSONResponse(
             status_code=500,
@@ -606,37 +656,32 @@ async def delete_location(id: uuid.UUID, parent_version: int):
 )
 async def health_check():
     uptime_ms = (time.time() - start_time) * 1000
-    try:
-        db_start = time.time()
-        async with pool.acquire() as conn:
-            await conn.execute("SELECT 1")
-        db_response_time = (time.time() - db_start) * 1000
-        
-        return {
-            "status": "healthy",
-            "timestamp": datetime.utcnow().isoformat() + "Z",
-            "uptime": round(uptime_ms, 2),
-            "database": {
-                "status": "healthy",
-                "responseTime": round(db_response_time, 2)
-            }
-        }
-    except Exception:
-        return JSONResponse(
-            status_code=503,
-            content={
-                "status": "unhealthy",
-                "timestamp": datetime.utcnow().isoformat() + "Z",
-                "uptime": round(uptime_ms, 2),
-                "database": {
-                    "status": "unhealthy",
-                    "responseTime": 0
-                }
-            }
-        )
+    pools = shard_manager.all_pools()
+    total_shards = len(pools)
 
-@app.get("/api/check-isolation")
-async def check_isolation():
-    async with pool.acquire() as conn:
-        isolation = await conn.fetchval("SHOW transaction_isolation;")
-        return {"current_isolation_level": isolation}
+    async def _ping(pool: asyncpg.Pool) -> bool:
+        try:
+            async with pool.acquire() as conn:
+                await conn.execute("SELECT 1")
+            return True
+        except Exception:
+            return False
+
+    db_start = time.time()
+    results = await asyncio.gather(*(_ping(p) for p in pools.values()))
+    db_response_time = (time.time() - db_start) * 1000
+    active_shards = sum(1 for r in results if r)
+
+    is_healthy = active_shards == total_shards and total_shards > 0
+    payload = {
+        "status": "healthy" if is_healthy else "degraded",
+        "timestamp": datetime.utcnow().isoformat() + "Z",
+        "uptime": round(uptime_ms, 2),
+        "database": {
+            "status": "healthy" if is_healthy else "unhealthy",
+            "responseTime": round(db_response_time, 2),
+            "shardsActive": active_shards,
+            "shardsTotal": total_shards
+        }
+    }
+    return JSONResponse(status_code=200 if is_healthy else 503, content=payload)
