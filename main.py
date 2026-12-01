@@ -47,7 +47,12 @@ async def execute_with_rebalance_retry(operation: Callable[[], Awaitable[T]]) ->
     """Якщо шард мігрував і права на старому вузлі відкликані — перечитуємо mapping.json і повторюємо."""
     try:
         return await operation()
-    except asyncpg.InsufficientPrivilegeError:
+    except (
+        asyncpg.InsufficientPrivilegeError,
+        asyncpg.ConnectionDoesNotExistError,
+        asyncpg.InvalidCatalogNameError,
+        asyncpg.ObjectNotInPrerequisiteStateError,
+    ):
         await shard_manager.reload_mapping()
         return await operation()
 
