@@ -48,6 +48,8 @@ services:
   postgres_00:
     <<: *postgres-common
     container_name: postgres_00
+    ports:
+      - "5430:5432"
     environment:
       POSTGRES_DB: postgres
       POSTGRES_USER: ${DB_USER:-postgres}
@@ -61,6 +63,8 @@ services:
   postgres_01:
     <<: *postgres-common
     container_name: postgres_01
+    ports:
+      - "5431:5432"
     environment:
       POSTGRES_DB: postgres
       POSTGRES_USER: ${DB_USER:-postgres}
@@ -74,6 +78,8 @@ services:
   postgres_02:
     <<: *postgres-common
     container_name: postgres_02
+    ports:
+      - "5432:5432"
     environment:
       POSTGRES_DB: postgres
       POSTGRES_USER: ${DB_USER:-postgres}
@@ -87,6 +93,8 @@ services:
   postgres_03:
     <<: *postgres-common
     container_name: postgres_03
+    ports:
+      - "15433:5432"
     environment:
       POSTGRES_DB: postgres
       POSTGRES_USER: ${DB_USER:-postgres}
